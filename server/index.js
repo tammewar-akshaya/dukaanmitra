@@ -10,7 +10,7 @@ export function createApp(routeDeps) {
     process.env.CLIENT_URL || 'http://localhost:*'
   )
     .split(',')
-    .map((o) => o.trim().replace(/\/+$/, ''))
+    .map((o) => o.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''))
     .filter(Boolean);
 
   const allowAnyLocalhost =
@@ -19,28 +19,31 @@ export function createApp(routeDeps) {
 
   function isOriginAllowed(origin) {
     if (!origin) return true;
-    const normalized = origin.replace(/\/+$/, '');
+    const normalized = origin.trim().replace(/\/+$/, '');
     if (allowedOrigins.includes(normalized)) return true;
     if (allowAnyLocalhost && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
       return true;
     }
+    console.warn(`CORS blocked origin: "${normalized}" | allowed: ${JSON.stringify(allowedOrigins)}`);
     return false;
   }
 
-  app.use(
-    cors({
-      origin(origin, callback) {
-        // Allow non-browser clients (curl/healthchecks), CLIENT_URL origins, and localhost:* in dev.
-        return callback(null, isOriginAllowed(origin));
-      },
-      credentials: false,
-    })
-  );
+  const corsOptions = {
+    origin(origin, callback) {
+      return callback(null, isOriginAllowed(origin));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: false,
+  };
+
+  app.use(cors(corsOptions));
+  app.options(/.*/, cors(corsOptions));
 
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'dukaanmitra-server' });
+    res.json({ ok: true, service: 'dukaanmitra-server', allowedOrigins });
   });
 
   app.use('/api', createApiRouter(routeDeps));
@@ -61,11 +64,8 @@ export function createApp(routeDeps) {
   return app;
 }
 
-const isDirectRun = process.argv[1] && import.meta.url.endsWith(process.argv[1].replaceAll('\\', '/').split('/').pop());
-if (isDirectRun) {
-  const port = Number(process.env.PORT) || 5001;
-  const app = createApp();
-  app.listen(port, () => {
-    console.log(`DukaanMitra server listening on port ${port}`);
-  });
-}
+const port = Number(process.env.PORT) || 5001;
+const app = createApp();
+app.listen(port, '0.0.0.0', () => {
+  console.log(`DukaanMitra server listening on port ${port}`);
+});
