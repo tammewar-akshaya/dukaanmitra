@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: dukaanmitra-server
+    runtime: node
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: CLIENT_URL
+        value: https://dukaanmitra-nu.vercel.app

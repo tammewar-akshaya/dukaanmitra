@@ -757,4 +757,42 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
     assert.equal(fakeDb.getRpcCalls(), beforeRpc + 1);
     assert.equal(fakeDb.tables.inventory.find((i) => i.id === 'inv-2').qty, beforeQty - 3);
   });
+
+  await t.test('17. Production CLIENT_URL normalization allows Vercel origin on OPTIONS and /health', async () => {
+    const prevClientUrl = process.env.CLIENT_URL;
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    process.env.CLIENT_URL = ' "https://dukaanmitra-nu.vercel.app/" ';
+
+    const prodSrv = await startTestServer({
+      startRunFn: async () => {},
+      resumeRunFn: async () => {},
+      sendEmailFn: async () => ({ messageId: 'ok' }),
+    });
+
+    try {
+      const healthRes = await fetch(`${prodSrv.baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = await healthRes.json();
+      assert.equal(healthJson.ok, true);
+
+      const preflight = await fetch(`${prodSrv.baseUrl}/api/auth/login`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://dukaanmitra-nu.vercel.app',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type,Authorization',
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(
+        preflight.headers.get('access-control-allow-origin'),
+        'https://dukaanmitra-nu.vercel.app'
+      );
+    } finally {
+      await prodSrv.close();
+      process.env.CLIENT_URL = prevClientUrl;
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
 });

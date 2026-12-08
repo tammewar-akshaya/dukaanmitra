@@ -1,0 +1,11 @@
+{
+  "name": "dukaanmitra",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "npm --prefix server install",
+    "build": "npm --prefix server install",
+    "start": "node server/index.js"
+  }
+}

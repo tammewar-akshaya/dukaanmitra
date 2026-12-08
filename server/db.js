@@ -1,5 +1,8 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import { fileURLToPath } from 'node:url';
 import { createClient } from '@supabase/supabase-js';
+
+dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
 
 let cachedClient = null;
 

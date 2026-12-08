@@ -1,10 +1,18 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import cors from 'cors';
 import express from 'express';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApiRouter } from './routes.js';
+
+// Load server/.env reliably whether started from repo root or from server/.
+dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
 
 export function createApp(routeDeps) {
   const app = express();
+
+  // Trust Render / reverse proxy headers so express-rate-limit uses client IP cleanly.
+  app.set('trust proxy', 1);
 
   const allowedOrigins = (
     process.env.CLIENT_URL || 'http://localhost:*'
@@ -20,7 +28,7 @@ export function createApp(routeDeps) {
   function isOriginAllowed(origin) {
     if (!origin) return true;
     const normalized = origin.trim().replace(/\/+$/, '');
-    if (allowedOrigins.includes(normalized)) return true;
+    if (allowedOrigins.includes('*') || allowedOrigins.includes(normalized)) return true;
     if (allowAnyLocalhost && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
       return true;
     }
@@ -43,7 +51,7 @@ export function createApp(routeDeps) {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'dukaanmitra-server', allowedOrigins });
+    res.json({ ok: true, service: 'dukaanmitra-server' });
   });
 
   app.use('/api', createApiRouter(routeDeps));
@@ -64,8 +72,18 @@ export function createApp(routeDeps) {
   return app;
 }
 
-const port = Number(process.env.PORT) || 5001;
-const app = createApp();
-app.listen(port, '0.0.0.0', () => {
-  console.log(`DukaanMitra server listening on port ${port}`);
-});
+export function startServer() {
+  const port = Number(process.env.PORT) || 5001;
+  const app = createApp();
+  return app.listen(port, '0.0.0.0', () => {
+    console.log(`DukaanMitra server listening on port ${port}`);
+  });
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectRun) {
+  startServer();
+}
