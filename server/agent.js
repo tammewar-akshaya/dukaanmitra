@@ -68,14 +68,34 @@ async function buildResumeFallbackPrompt(run, answer) {
   ].join('\n');
 }
 
-function createAgentAndRunner({ userId, runId, state }) {
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-  console.log(`[Agent] run=${runId} GEMINI_MODEL=${model}`);
+let customRunnerFactory = null;
+export function setRunnerFactoryForTesting(fn) {
+  customRunnerFactory = fn;
+}
+
+export function buildModelFallbackChain(primary = process.env.GEMINI_MODEL || 'gemini-2.5-flash') {
+  const candidates = [primary, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+function isFallbackEligibleError(err) {
+  const code = Number(err?.statusCode || err?.status || 0);
+  if (code === 503 || code === 429) return true;
+  const msg = err?.message || '';
+  return /\b(503|429)\b/.test(msg) || /high demand|rate limit|resource_exhausted|unavailable/i.test(msg);
+}
+
+function createAgentAndRunner({ userId, runId, state, model }) {
+  const resolvedModel = model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  console.log(`[Agent] run=${runId} GEMINI_MODEL=${resolvedModel}`);
+  if (customRunnerFactory) {
+    return customRunnerFactory({ userId, runId, state, model: resolvedModel });
+  }
   const tools = createRunTools({ userId, runId, state });
 
   const agent = new LlmAgent({
     name: 'dukaanmitra_agent',
-    model,
+    model: resolvedModel,
     description: 'Kirana shop inventory and supplier ordering assistant.',
     instruction: AGENT_INSTRUCTION,
     tools,
@@ -86,7 +106,7 @@ function createAgentAndRunner({ userId, runId, state }) {
     agent,
   });
 
-  return { runner, agent };
+  return { runner, agent, model: resolvedModel };
 }
 
 async function logStep(runId, step) {
@@ -94,8 +114,7 @@ async function logStep(runId, step) {
   await supabase.from('steps').insert({ run_id: runId, ...step });
 }
 
-async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage, runId, state }) {
-  const maxRetries = 2;
+async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage, runId, state, maxRetries = 2, model }) {
   let lastText = '';
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -109,7 +128,7 @@ async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage,
         const fnCalls = getFunctionCalls(event);
         const text = stringifyContent(event);
         console.log(
-          `[ADK] run=${runId} author=${event.author} errorCode=${event.errorCode || '-'} fnCalls=${fnCalls.map((c) => c.name).join(',') || '-'} textLen=${text?.length || 0}`
+          `[ADK] run=${runId} model=${model} author=${event.author} errorCode=${event.errorCode || '-'} fnCalls=${fnCalls.map((c) => c.name).join(',') || '-'} textLen=${text?.length || 0}`
         );
 
         // ADK yields model/API errors on the event instead of throwing; surface them as failures.
@@ -133,14 +152,14 @@ async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage,
       }
       return lastText;
     } catch (err) {
-      console.error(`[ADK] run=${runId} attempt=${attempt + 1} error:`, err?.message || err);
+      console.error(`[ADK] run=${runId} model=${model} attempt=${attempt + 1} error:`, err?.message || err);
       const isBadRequest = err?.statusCode === 400;
       if (attempt < maxRetries && !state.pausedForUser && !isBadRequest) {
         await logStep(runId, {
           kind: 'retry',
           tool: 'gemini_agent',
-          input: { attempt: attempt + 1 },
-          observation: { error: err?.message || String(err), nextAttempt: attempt + 2 },
+          input: { attempt: attempt + 1, model },
+          observation: { error: err?.message || String(err), nextAttempt: attempt + 2, model },
           status: 'retrying',
         });
         await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
@@ -150,6 +169,56 @@ async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage,
     }
   }
   return lastText;
+}
+
+// Run primary model with retries; on 503/429 fall back once to gemini-2.5-flash, then gemini-2.5-flash-lite.
+async function executeWithModelFallback({ run, userId, runId, state, initialRunner, initialSessionId, promptText }) {
+  const chain = buildModelFallbackChain();
+  let runner = initialRunner;
+  let sessionId = initialSessionId;
+  let currentPrompt = promptText;
+
+  for (let idx = 0; idx < chain.length; idx++) {
+    const model = chain[idx];
+    const maxRetries = idx === 0 ? 2 : 0; // Retry primary twice; try each fallback model once.
+    try {
+      return await executeRunnerWithRetries({
+        runner,
+        userId,
+        sessionId,
+        newMessage: { role: 'user', parts: [{ text: currentPrompt }] },
+        runId,
+        state,
+        maxRetries,
+        model,
+      });
+    } catch (err) {
+      const nextModel = chain[idx + 1];
+      if (!nextModel || state.pausedForUser || !isFallbackEligibleError(err)) {
+        throw err;
+      }
+
+      console.warn(`[Agent] run=${runId} ${model} hit 503/429; falling back to ${nextModel}`);
+      await logStep(runId, {
+        kind: 'retry',
+        tool: 'gemini_agent',
+        input: { failedModel: model, fallbackModel: nextModel },
+        observation: { error: err?.message || String(err), switchingTo: nextModel },
+        status: 'retrying',
+      });
+
+      // Create a clean ADK runner & session on the fallback model and continue from any prior steps.
+      ({ runner } = createAgentAndRunner({ userId, runId, state, model: nextModel }));
+      const session = await runner.sessionService.createSession({ appName: APP_NAME, userId });
+      sessionId = session.id;
+      activeRunSessions.set(runId, { runner, sessionId, userId, state });
+
+      if (state.toolCalls > 0) {
+        currentPrompt = await buildResumeFallbackPrompt(run, 'Continue after transient model fallback.');
+      }
+    }
+  }
+  return '';
 }
 
 async function finalizeRunStatus({ runId, userId, state, summaryText }) {
@@ -228,13 +297,14 @@ export async function startAgentRun({ runId, userId }) {
 
     activeRunSessions.set(runId, { runner, sessionId: session.id, userId, state });
 
-    const summaryText = await executeRunnerWithRetries({
-      runner,
+    const summaryText = await executeWithModelFallback({
+      run,
       userId,
-      sessionId: session.id,
-      newMessage: { role: 'user', parts: [{ text: buildInitialPrompt(run) }] },
       runId,
       state,
+      initialRunner: runner,
+      initialSessionId: session.id,
+      promptText: buildInitialPrompt(run),
     });
 
     await finalizeRunStatus({ runId, userId, state, summaryText });
@@ -325,13 +395,14 @@ export async function resumeAgentRun({ runId, userId, answer }) {
       promptText = await buildResumeFallbackPrompt(run, answer);
     }
 
-    const summaryText = await executeRunnerWithRetries({
-      runner,
+    const summaryText = await executeWithModelFallback({
+      run,
       userId,
-      sessionId,
-      newMessage: { role: 'user', parts: [{ text: promptText }] },
       runId,
       state,
+      initialRunner: runner,
+      initialSessionId: sessionId,
+      promptText,
     });
 
     await finalizeRunStatus({ runId, userId, state, summaryText });

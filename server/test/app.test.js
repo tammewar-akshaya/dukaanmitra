@@ -795,4 +795,88 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
       process.env.NODE_ENV = prevNodeEnv;
     }
   });
+
+  await t.test('18. Agent falls back from primary model -> gemini-2.5-flash -> gemini-2.5-flash-lite on 503/429', async () => {
+    const { startAgentRun, setRunnerFactoryForTesting } = await import('../agent.js');
+    const prevModel = process.env.GEMINI_MODEL;
+    process.env.GEMINI_MODEL = 'gemini-2.5-pro';
+
+    const triedModels = [];
+    const makeFakeRunner = (model, behavior) => ({
+      sessionService: {
+        async createSession() {
+          return { id: `sess-${model}` };
+        },
+      },
+      async *runAsync() {
+        triedModels.push(model);
+        yield* behavior();
+      },
+    });
+
+    try {
+      // Case A: primary (503 x3) -> gemini-2.5-flash (429 x1) -> gemini-2.5-flash-lite (success)
+      const runOkId = 'run-fallback-ok';
+      fakeDb.tables.runs.push({
+        id: runOkId,
+        user_id: userId,
+        goal: 'Fallback test',
+        input_type: 'text',
+        extracted: { intent: 'other', items: [] },
+        status: 'queued',
+        created_at: new Date().toISOString(),
+      });
+
+      setRunnerFactoryForTesting(({ model }) => ({
+        runner: makeFakeRunner(model, function* () {
+          if (model === 'gemini-2.5-pro') {
+            yield { author: 'dukaanmitra_agent', errorCode: '503', errorMessage: 'High demand' };
+          } else if (model === 'gemini-2.5-flash') {
+            yield { author: 'dukaanmitra_agent', errorCode: '429', errorMessage: 'Rate limit exceeded' };
+          } else {
+            yield { author: 'dukaanmitra_agent', content: { parts: [{ text: 'Completed on lite!' }] } };
+          }
+        }),
+      }));
+
+      await startAgentRun({ runId: runOkId, userId });
+      assert.deepEqual(triedModels, [
+        'gemini-2.5-pro',
+        'gemini-2.5-pro',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+      ]);
+      const okRun = fakeDb.tables.runs.find((r) => r.id === runOkId);
+      assert.equal(okRun.status, 'completed');
+      assert.equal(okRun.result, 'Completed on lite!');
+
+      // Case B: all models fail 503/429 -> run marked FAILED
+      triedModels.length = 0;
+      const runFailId = 'run-fallback-fail';
+      fakeDb.tables.runs.push({
+        id: runFailId,
+        user_id: userId,
+        goal: 'All models fail',
+        input_type: 'text',
+        extracted: { intent: 'other', items: [] },
+        status: 'queued',
+        created_at: new Date().toISOString(),
+      });
+
+      setRunnerFactoryForTesting(({ model }) => ({
+        runner: makeFakeRunner(model, function* () {
+          yield { author: 'dukaanmitra_agent', errorCode: '503', errorMessage: `${model} overloaded` };
+        }),
+      }));
+
+      await startAgentRun({ runId: runFailId, userId });
+      const failRun = fakeDb.tables.runs.find((r) => r.id === runFailId);
+      assert.equal(failRun.status, 'failed');
+      assert.match(failRun.result, /gemini-2\.5-flash-lite overloaded/);
+    } finally {
+      setRunnerFactoryForTesting(null);
+      process.env.GEMINI_MODEL = prevModel;
+    }
+  });
 });
