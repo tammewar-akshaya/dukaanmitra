@@ -2,7 +2,7 @@ import { InMemoryRunner, LlmAgent } from '@google/adk';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setSupabaseForTesting } from '../db.js';
-import { setGenAIForTesting } from '../extract.js';
+import { setExtractRetryDelayForTesting, setGenAIForTesting } from '../extract.js';
 import { createApp } from '../index.js';
 import { sendBrevoEmail } from '../routes.js';
 import { calculateBillTotals, createRunTools } from '../tools.js';
@@ -443,25 +443,38 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
     assert.equal(fakeDb.tables.inventory.find((i) => i.id === 'inv-1').qty, beforeQty + 10);
   });
 
-  await t.test('8. AI API failure retries twice and email timeout marks unknown', async () => {
-    let aiCalls = 0;
-    nextGeminiBehavior = async () => {
-      aiCalls += 1;
+  await t.test('8. AI extraction switches models round-robin across 4 attempts and email timeout marks unknown', async () => {
+    setExtractRetryDelayForTesting(10);
+    const prevModel = process.env.GEMINI_MODEL;
+    process.env.GEMINI_MODEL = 'gemini-3-flash-preview';
+    const triedExtractModels = [];
+    nextGeminiBehavior = async (req) => {
+      triedExtractModels.push(req.model);
       throw new Error('Gemini 503 unavailable');
     };
 
-    const form = new FormData();
-    form.append('text', 'Add 5 kg sugar');
+    try {
+      const form = new FormData();
+      form.append('text', 'Add 5 kg sugar');
 
-    const aiRes = await fetch(`${srv.baseUrl}/api/extract`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
-    assert.equal(aiRes.status, 502);
-    assert.equal(aiCalls, 3); // initial + 2 retries
-    const aiErr = await aiRes.json();
-    assert.equal(aiErr.retryLog.length, 3);
+      const aiRes = await fetch(`${srv.baseUrl}/api/extract`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      assert.equal(aiRes.status, 502);
+      assert.deepEqual(triedExtractModels, [
+        'gemini-3-flash-preview',
+        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3-pro-preview',
+      ]);
+      const aiErr = await aiRes.json();
+      assert.equal(aiErr.retryLog.length, 4);
+    } finally {
+      setExtractRetryDelayForTesting(null);
+      process.env.GEMINI_MODEL = prevModel;
+    }
 
     // Email timeout marks action "unknown" without retrying
     emailMode = 'timeout';
@@ -796,10 +809,15 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
     }
   });
 
-  await t.test('18. Agent falls back from primary model -> gemini-2.5-flash -> gemini-2.5-flash-lite on 503/429', async () => {
-    const { startAgentRun, setRunnerFactoryForTesting } = await import('../agent.js');
+  await t.test('18. Agent switches to a different model round-robin on each 503/429 retry (4 attempts)', async () => {
+    const {
+      startAgentRun,
+      setRunnerFactoryForTesting,
+      setAgentRetryDelayForTesting,
+    } = await import('../agent.js');
     const prevModel = process.env.GEMINI_MODEL;
-    process.env.GEMINI_MODEL = 'gemini-2.5-pro';
+    process.env.GEMINI_MODEL = 'gemini-3-flash-preview';
+    setAgentRetryDelayForTesting(10);
 
     const triedModels = [];
     const makeFakeRunner = (model, behavior) => ({
@@ -815,7 +833,7 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
     });
 
     try {
-      // Case A: primary (503 x3) -> gemini-2.5-flash (429 x1) -> gemini-2.5-flash-lite (success)
+      // Case A: 503 -> 429 -> 503 -> succeeds on 4th model (gemini-3-pro-preview)
       const runOkId = 'run-fallback-ok';
       fakeDb.tables.runs.push({
         id: runOkId,
@@ -829,29 +847,26 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
 
       setRunnerFactoryForTesting(({ model }) => ({
         runner: makeFakeRunner(model, function* () {
-          if (model === 'gemini-2.5-pro') {
-            yield { author: 'dukaanmitra_agent', errorCode: '503', errorMessage: 'High demand' };
-          } else if (model === 'gemini-2.5-flash') {
-            yield { author: 'dukaanmitra_agent', errorCode: '429', errorMessage: 'Rate limit exceeded' };
+          if (model === 'gemini-3-pro-preview') {
+            yield { author: 'dukaanmitra_agent', content: { parts: [{ text: 'Completed on pro preview!' }] } };
           } else {
-            yield { author: 'dukaanmitra_agent', content: { parts: [{ text: 'Completed on lite!' }] } };
+            yield { author: 'dukaanmitra_agent', errorCode: model === 'gemini-2.5-flash' ? '429' : '503', errorMessage: `${model} busy` };
           }
         }),
       }));
 
       await startAgentRun({ runId: runOkId, userId });
       assert.deepEqual(triedModels, [
-        'gemini-2.5-pro',
-        'gemini-2.5-pro',
-        'gemini-2.5-pro',
+        'gemini-3-flash-preview',
         'gemini-2.5-flash',
-        'gemini-2.5-flash-lite',
+        'gemini-3.5-flash-lite',
+        'gemini-3-pro-preview',
       ]);
       const okRun = fakeDb.tables.runs.find((r) => r.id === runOkId);
       assert.equal(okRun.status, 'completed');
-      assert.equal(okRun.result, 'Completed on lite!');
+      assert.equal(okRun.result, 'Completed on pro preview!');
 
-      // Case B: all models fail 503/429 -> run marked FAILED
+      // Case B: all 4 models fail 503/429 -> run marked FAILED
       triedModels.length = 0;
       const runFailId = 'run-fallback-fail';
       fakeDb.tables.runs.push({
@@ -871,11 +886,18 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
       }));
 
       await startAgentRun({ runId: runFailId, userId });
+      assert.deepEqual(triedModels, [
+        'gemini-3-flash-preview',
+        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3-pro-preview',
+      ]);
       const failRun = fakeDb.tables.runs.find((r) => r.id === runFailId);
       assert.equal(failRun.status, 'failed');
-      assert.match(failRun.result, /gemini-2\.5-flash-lite overloaded/);
+      assert.match(failRun.result, /gemini-3-pro-preview overloaded/);
     } finally {
       setRunnerFactoryForTesting(null);
+      setAgentRetryDelayForTesting(null);
       process.env.GEMINI_MODEL = prevModel;
     }
   });

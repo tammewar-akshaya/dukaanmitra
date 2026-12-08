@@ -73,20 +73,39 @@ export function setRunnerFactoryForTesting(fn) {
   customRunnerFactory = fn;
 }
 
-export function buildModelFallbackChain(primary = process.env.GEMINI_MODEL || 'gemini-2.5-flash') {
-  const candidates = [primary, 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
-  return [...new Set(candidates.filter(Boolean))];
+let agentRetryDelayOverrideMs = null;
+export function setAgentRetryDelayForTesting(ms) {
+  agentRetryDelayOverrideMs = ms;
 }
 
-function isFallbackEligibleError(err) {
+export function buildModelFallbackChain() {
+  return [
+    ...new Set(
+      [
+        process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
+        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3-pro-preview',
+        'gemini-3-flash-preview',
+      ].filter(Boolean)
+    ),
+  ];
+}
+
+function isRetryableModelError(err) {
   const code = Number(err?.statusCode || err?.status || 0);
-  if (code === 503 || code === 429) return true;
+  if (code === 400) return false;
+  if (code === 503 || code === 429 || code >= 500) return true;
   const msg = err?.message || '';
-  return /\b(503|429)\b/.test(msg) || /high demand|rate limit|resource_exhausted|unavailable/i.test(msg);
+  return (
+    /\b(503|429)\b/.test(msg) ||
+    /high demand|rate limit|resource_exhausted|unavailable|overloaded/i.test(msg) ||
+    code === 0
+  );
 }
 
 function createAgentAndRunner({ userId, runId, state, model }) {
-  const resolvedModel = model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const resolvedModel = model || buildModelFallbackChain()[0];
   console.log(`[Agent] run=${runId} GEMINI_MODEL=${resolvedModel}`);
   if (customRunnerFactory) {
     return customRunnerFactory({ userId, runId, state, model: resolvedModel });
@@ -114,107 +133,94 @@ async function logStep(runId, step) {
   await supabase.from('steps').insert({ run_id: runId, ...step });
 }
 
-async function executeRunnerWithRetries({ runner, userId, sessionId, newMessage, runId, state, maxRetries = 2, model }) {
+async function runSingleAttempt({ runner, userId, sessionId, newMessage, runId, state, model }) {
   let lastText = '';
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      for await (const event of runner.runAsync({
-        userId,
-        sessionId,
-        newMessage,
-        runConfig: { maxLlmCalls: 14 },
-      })) {
-        const fnCalls = getFunctionCalls(event);
-        const text = stringifyContent(event);
-        console.log(
-          `[ADK] run=${runId} model=${model} author=${event.author} errorCode=${event.errorCode || '-'} fnCalls=${fnCalls.map((c) => c.name).join(',') || '-'} textLen=${text?.length || 0}`
-        );
+  for await (const event of runner.runAsync({
+    userId,
+    sessionId,
+    newMessage,
+    runConfig: { maxLlmCalls: 14 },
+  })) {
+    const fnCalls = getFunctionCalls(event);
+    const text = stringifyContent(event);
+    console.log(
+      `[ADK] run=${runId} model=${model} author=${event.author} errorCode=${event.errorCode || '-'} fnCalls=${fnCalls.map((c) => c.name).join(',') || '-'} textLen=${text?.length || 0}`
+    );
 
-        // ADK yields model/API errors on the event instead of throwing; surface them as failures.
-        if (event.errorCode || event.errorMessage) {
-          const apiErr = new Error(
-            `Gemini ADK error (${event.errorCode || 'unknown'}): ${event.errorMessage || 'Model request failed'}`
-          );
-          apiErr.statusCode = Number(event.errorCode) || 500;
-          throw apiErr;
-        }
-
-        if (event.author === 'dukaanmitra_agent' && text && !fnCalls.length) {
-          lastText = text;
-        }
-        if (state.pausedForUser) {
-          break;
-        }
-      }
-      if (!lastText.trim() && state.toolCalls === 0 && !state.pausedForUser) {
-        throw new Error('Agent produced no response or tool calls.');
-      }
-      return lastText;
-    } catch (err) {
-      console.error(`[ADK] run=${runId} model=${model} attempt=${attempt + 1} error:`, err?.message || err);
-      const isBadRequest = err?.statusCode === 400;
-      if (attempt < maxRetries && !state.pausedForUser && !isBadRequest) {
-        await logStep(runId, {
-          kind: 'retry',
-          tool: 'gemini_agent',
-          input: { attempt: attempt + 1, model },
-          observation: { error: err?.message || String(err), nextAttempt: attempt + 2, model },
-          status: 'retrying',
-        });
-        await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
-        continue;
-      }
-      throw err;
+    // ADK yields model/API errors on the event instead of throwing; surface them as failures.
+    if (event.errorCode || event.errorMessage) {
+      const apiErr = new Error(
+        `Gemini ADK error (${event.errorCode || 'unknown'}): ${event.errorMessage || 'Model request failed'}`
+      );
+      apiErr.statusCode = Number(event.errorCode) || 500;
+      throw apiErr;
     }
+
+    if (event.author === 'dukaanmitra_agent' && text && !fnCalls.length) {
+      lastText = text;
+    }
+    if (state.pausedForUser) {
+      break;
+    }
+  }
+
+  if (!lastText.trim() && state.toolCalls === 0 && !state.pausedForUser) {
+    throw new Error('Agent produced no response or tool calls.');
   }
   return lastText;
 }
 
-// Run primary model with retries; on 503/429 fall back once to gemini-2.5-flash, then gemini-2.5-flash-lite.
+// Try up to 4 attempts, switching to a different model round-robin on each retry with 1500ms, 3000ms, 4500ms backoff.
 async function executeWithModelFallback({ run, userId, runId, state, initialRunner, initialSessionId, promptText }) {
-  const chain = buildModelFallbackChain();
+  const models = buildModelFallbackChain();
+  const maxAttempts = 4;
+  const baseDelayMs = agentRetryDelayOverrideMs ?? 1500;
   let runner = initialRunner;
   let sessionId = initialSessionId;
   let currentPrompt = promptText;
 
-  for (let idx = 0; idx < chain.length; idx++) {
-    const model = chain[idx];
-    const maxRetries = idx === 0 ? 2 : 0; // Retry primary twice; try each fallback model once.
+  for (let i = 0; i < maxAttempts; i++) {
+    const model = models[i % models.length];
     try {
-      return await executeRunnerWithRetries({
+      return await runSingleAttempt({
         runner,
         userId,
         sessionId,
         newMessage: { role: 'user', parts: [{ text: currentPrompt }] },
         runId,
         state,
-        maxRetries,
         model,
       });
     } catch (err) {
-      const nextModel = chain[idx + 1];
-      if (!nextModel || state.pausedForUser || !isFallbackEligibleError(err)) {
+      console.error(`[ADK] run=${runId} attempt=${i + 1}/${maxAttempts} model=${model} error:`, err?.message || err);
+      const isLast = i === maxAttempts - 1;
+      if (isLast || state.pausedForUser || !isRetryableModelError(err)) {
         throw err;
       }
 
-      console.warn(`[Agent] run=${runId} ${model} hit 503/429; falling back to ${nextModel}`);
+      const nextModel = models[(i + 1) % models.length];
+      const delayMs = baseDelayMs * (i + 1); // 1500ms, 3000ms, 4500ms
+      console.warn(`[Agent] run=${runId} ${model} failed; retrying in ${delayMs}ms on ${nextModel}`);
+
       await logStep(runId, {
         kind: 'retry',
         tool: 'gemini_agent',
-        input: { failedModel: model, fallbackModel: nextModel },
+        input: { attempt: i + 1, failedModel: model, nextModel, delayMs },
         observation: { error: err?.message || String(err), switchingTo: nextModel },
         status: 'retrying',
       });
 
-      // Create a clean ADK runner & session on the fallback model and continue from any prior steps.
+      await new Promise((r) => setTimeout(r, delayMs));
+
+      // Create a fresh ADK runner & session on the next round-robin model.
       ({ runner } = createAgentAndRunner({ userId, runId, state, model: nextModel }));
       const session = await runner.sessionService.createSession({ appName: APP_NAME, userId });
       sessionId = session.id;
       activeRunSessions.set(runId, { runner, sessionId, userId, state });
 
       if (state.toolCalls > 0) {
-        currentPrompt = await buildResumeFallbackPrompt(run, 'Continue after transient model fallback.');
+        currentPrompt = await buildResumeFallbackPrompt(run, 'Continue after model fallback.');
       }
     }
   }

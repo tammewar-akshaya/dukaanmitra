@@ -99,31 +99,57 @@ function getGenAIClient() {
   return new GoogleGenAI({ apiKey });
 }
 
-// Retry helper: initial call + up to 2 retries with backoff.
-export async function withRetries(fn, { retries = 2, baseDelayMs = 500 } = {}) {
+// Round-robin fallback models: primary GEMINI_MODEL first, then distinct fallbacks.
+export function getFallbackModels() {
+  return [
+    ...new Set(
+      [
+        process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
+        'gemini-2.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3-pro-preview',
+        'gemini-3-flash-preview',
+      ].filter(Boolean)
+    ),
+  ];
+}
+
+let retryDelayOverrideMs = null;
+export function setExtractRetryDelayForTesting(ms) {
+  retryDelayOverrideMs = ms;
+}
+
+// Retry helper: 4 attempts total, switching models round-robin with 1500ms, 3000ms, 4500ms backoff.
+export async function withRetries(fn, { maxAttempts = 4, baseDelayMs = 1500 } = {}) {
+  const models = getFallbackModels();
   const retryLog = [];
   let lastError;
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  const effectiveBase = retryDelayOverrideMs ?? baseDelayMs;
+
+  for (let i = 0; i < maxAttempts; i++) {
+    const model = models[i % models.length];
     try {
-      const value = await fn(attempt);
-      return { value, retries: attempt, retryLog };
+      const value = await fn(i, model);
+      return { value, retries: i, retryLog, model };
     } catch (err) {
       lastError = err;
-      if (err instanceof UnreadableInputError || err?.noRetry) {
+      if (err instanceof UnreadableInputError || err?.noRetry || err?.status === 400) {
         throw err;
       }
       retryLog.push({
-        attempt: attempt + 1,
+        attempt: i + 1,
+        model,
         error: err?.message || String(err),
       });
-      if (attempt < retries) {
-        const delay = baseDelayMs * Math.pow(2, attempt);
+      if (i < maxAttempts - 1) {
+        const delay = effectiveBase * (i + 1);
+        console.warn(`[Extract] attempt=${i + 1} model=${model} failed (${err?.message}); retrying in ${delay}ms on ${models[(i + 1) % models.length]}`);
         await new Promise((r) => setTimeout(r, delay));
       }
     }
   }
   const wrapped = new Error(
-    `AI extraction failed after ${retries + 1} attempts: ${lastError?.message || 'Unknown error'}`
+    `AI extraction failed after ${maxAttempts} attempts: ${lastError?.message || 'Unknown error'}`
   );
   wrapped.status = 502;
   wrapped.retryLog = retryLog;
@@ -173,7 +199,6 @@ export async function extractInput({ file, text, goal }) {
   }
 
   const ai = getGenAIClient();
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
   const parts = [];
   if (file) {
@@ -197,7 +222,7 @@ export async function extractInput({ file, text, goal }) {
   }
   parts.push({ text: userLines.join('\n') });
 
-  const { value: extracted, retries, retryLog } = await withRetries(async () => {
+  const { value: extracted, retries, retryLog } = await withRetries(async (_attemptIdx, model) => {
     const response = await ai.models.generateContent({
       model,
       contents: [{ role: 'user', parts }],
