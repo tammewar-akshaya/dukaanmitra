@@ -4,6 +4,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApiRouter } from './routes.js';
+import { createGoogleAuthRouter } from './routes/googleAuth.js';
 
 // Load server/.env reliably whether started from repo root or from server/.
 dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
@@ -54,6 +55,7 @@ export function createApp(routeDeps) {
     res.json({ ok: true, service: 'dukaanmitra-server' });
   });
 
+  app.use('/api/google', createGoogleAuthRouter(routeDeps?.googleAuthDeps));
   app.use('/api', createApiRouter(routeDeps));
 
   app.use((err, _req, res, _next) => {

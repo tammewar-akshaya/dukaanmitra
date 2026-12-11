@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Edit3, Loader2, Plus } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { Edit3, Loader2, Mail, Plus } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
 
 export default function SuppliersPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [suppliers, setSuppliers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -10,22 +12,69 @@ export default function SuppliersPage() {
   const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  async function loadSuppliers() {
+  const [gmailStatus, setGmailStatus] = useState({ connected: false, googleEmail: null });
+  const [gmailLoading, setGmailLoading] = useState(true);
+  const [gmailBusy, setGmailBusy] = useState(false);
+  const [gmailNotice, setGmailNotice] = useState('');
+
+  async function loadPageData() {
     setLoading(true);
+    setGmailLoading(true);
     try {
-      const { data } = await api.get('/suppliers');
-      setSuppliers(data.suppliers || []);
+      const [supRes, gmailRes] = await Promise.all([
+        api.get('/suppliers'),
+        api.get('/google/status').catch(() => ({ data: { connected: false, googleEmail: null } })),
+      ]);
+      setSuppliers(supRes.data.suppliers || []);
+      setGmailStatus(gmailRes.data || { connected: false, googleEmail: null });
       setError('');
     } catch (err) {
       setError(getErrorMessage(err, 'Failed to load suppliers'));
     } finally {
       setLoading(false);
+      setGmailLoading(false);
     }
   }
 
   useEffect(() => {
-    loadSuppliers();
+    const gmailParam = searchParams.get('gmail');
+    const reasonParam = searchParams.get('reason');
+    if (gmailParam === 'connected') {
+      setGmailNotice('Gmail account connected. Reorder emails will now be sent from your Gmail.');
+      setSearchParams({}, { replace: true });
+    } else if (gmailParam === 'error') {
+      setError(reasonParam ? `Gmail connection failed: ${reasonParam}` : 'Gmail connection failed.');
+      setSearchParams({}, { replace: true });
+    }
+    loadPageData();
   }, []);
+
+  async function handleConnectGmail() {
+    setGmailBusy(true);
+    setError('');
+    try {
+      const { data } = await api.get('/google/connect');
+      if (!data?.url) throw new Error('Did not receive Google OAuth URL');
+      window.location.href = data.url;
+    } catch (err) {
+      setError(getErrorMessage(err, 'Could not start Gmail connection'));
+      setGmailBusy(false);
+    }
+  }
+
+  async function handleDisconnectGmail() {
+    setGmailBusy(true);
+    setError('');
+    setGmailNotice('');
+    try {
+      await api.post('/google/disconnect');
+      setGmailStatus({ connected: false, googleEmail: null });
+    } catch (err) {
+      setError(getErrorMessage(err, 'Could not disconnect Gmail'));
+    } finally {
+      setGmailBusy(false);
+    }
+  }
 
   async function handleSave(e) {
     e.preventDefault();
@@ -39,7 +88,7 @@ export default function SuppliersPage() {
       }
       setForm({ name: '', email: '' });
       setEditingId(null);
-      await loadSuppliers();
+      await loadPageData();
     } catch (err) {
       setError(getErrorMessage(err, 'Could not save supplier'));
     } finally {
@@ -52,6 +101,58 @@ export default function SuppliersPage() {
       <div>
         <h1 className="text-xl font-extrabold text-black">Suppliers</h1>
         <p className="text-sm text-neutral-600">Wholesalers and distributors you order stock from</p>
+      </div>
+
+      {/* Gmail OAuth Connection Card */}
+      <div className="bg-white rounded-2xl border-2 border-black shadow-[0_3px_0_#111] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-neutral-100 border border-neutral-300 flex items-center justify-center shrink-0">
+              <Mail className="w-5 h-5 text-[#3730A3]" />
+            </div>
+            <div>
+              <h2 className="text-sm font-extrabold text-black">Gmail Connection</h2>
+              {gmailLoading ? (
+                <p className="text-xs text-neutral-500">Checking Gmail status...</p>
+              ) : gmailStatus.connected ? (
+                <span className="inline-block mt-0.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#3730A3] text-white">
+                  Connected: {gmailStatus.googleEmail || 'Gmail linked'}
+                </span>
+              ) : (
+                <p className="text-xs text-neutral-600">
+                  Connect your Gmail so reorder emails are sent from your shop email.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {!gmailLoading &&
+            (gmailStatus.connected ? (
+              <button
+                type="button"
+                onClick={handleDisconnectGmail}
+                disabled={gmailBusy}
+                className="px-4 py-2 rounded-xl bg-neutral-200 hover:bg-neutral-300 disabled:opacity-60 text-black text-xs font-bold cursor-pointer"
+              >
+                {gmailBusy ? 'Disconnecting...' : 'Disconnect'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleConnectGmail}
+                disabled={gmailBusy}
+                className="px-4 py-2 rounded-xl bg-[#3730A3] hover:opacity-90 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                {gmailBusy ? 'Opening Google...' : 'Connect Gmail'}
+              </button>
+            ))}
+        </div>
+
+        {gmailNotice && (
+          <div className="bg-neutral-100 border border-neutral-300 rounded-xl px-3 py-2 text-xs font-semibold text-black">
+            {gmailNotice}
+          </div>
+        )}
       </div>
 
       {error && (

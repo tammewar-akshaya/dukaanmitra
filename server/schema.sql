@@ -10,8 +10,14 @@ create table if not exists public.users (
   name text not null,
   email text not null unique,
   password_hash text not null,
+  google_email text,
+  google_refresh_token text,
   created_at timestamptz not null default now()
 );
+
+-- Safe idempotent migration for existing databases
+alter table public.users add column if not exists google_email text;
+alter table public.users add column if not exists google_refresh_token text;
 
 -- 2. Shop inventory
 create table if not exists public.inventory (
@@ -39,6 +45,9 @@ create table if not exists public.suppliers (
 );
 
 create index if not exists idx_suppliers_user_id on public.suppliers(user_id);
+
+-- Optional linked supplier on inventory items for automatic reorder lookup
+alter table public.inventory add column if not exists supplier_id uuid references public.suppliers(id) on delete set null;
 
 -- 4. Agent runs
 create table if not exists public.runs (

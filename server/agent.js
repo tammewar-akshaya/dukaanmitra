@@ -22,13 +22,13 @@ STRICT WORKFLOW:
    - If any item is NOT found or is ambiguous, call ask_user to clarify.
    - Check the current stock returned by lookup_inventory: NEVER let stock go below 0. If sold qty > current qty, call ask_user explaining how much is in stock and asking how much was actually sold.
    - Once all items are unambiguously matched and stock is sufficient, call propose_sale(items) using the matched inventoryId, name, qty, and unit.
-4. For supplier orders or low-stock requests:
-   - Call find_low_stock() and/or lookup_inventory(itemNames) to see current stock levels.
-   - Call find_supplier(name) to find the supplier.
-   - If the supplier is missing or multiple suppliers match ambiguously, or if order quantities are missing, call ask_user.
-   - Once supplier and items/quantities are clear, call propose_supplier_order(supplierId, items, message).
+4. For supplier orders or low-stock requests (intent === "order_supplier"):
+   - Call find_low_stock() and/or lookup_inventory(itemNames) if checking stock levels.
+   - Call find_supplier(name) (pass the spoken supplier name if given, or "" to list saved suppliers).
+   - Once items and quantities are known, call propose_supplier_order(supplierId, supplierName, items, message) to look up the supplier's email and send the purchase order email from the shopkeeper's connected Gmail.
+   - If propose_supplier_order reports SUPPLIER_MISSING / SUPPLIER_NOT_FOUND or Gmail not connected, tell the user clearly to add the supplier or connect Gmail on the Suppliers page.
 5. RULES:
-   - You have NO tool that edits inventory or sends emails directly; only propose_* tools create approval cards.
+   - Stock additions (propose_stock_update) and sales (propose_sale) create pending approval cards; propose_supplier_order sends the supplier reorder email directly via the shopkeeper's connected Gmail.
    - Maximum 12 tool calls per run. Be concise and avoid redundant calls.
    - Finish with a short, friendly summary in the user's language (Telugu, Hindi, or English, matching their input/goal).`;
 

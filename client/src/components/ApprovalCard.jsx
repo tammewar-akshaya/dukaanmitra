@@ -169,6 +169,9 @@ export default function ApprovalCard({ action, onApprove, onReject }) {
           </div>
         ) : (
           <div className="space-y-2">
+            {payload.from && (
+              <p className="text-xs font-medium text-neutral-500">From: {payload.from}</p>
+            )}
             <p className="text-xs font-medium text-neutral-500">
               To: {payload.supplierName}
               {payload.supplierEmail ? ` (${payload.supplierEmail})` : ''}

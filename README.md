@@ -46,8 +46,11 @@ Express API (Render)
 | `SUPABASE_URL` | Supabase project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (backend only, never exposed to client) |
 | `JWT_SECRET` | Random secret string for signing JWT tokens |
-| `BREVO_API_KEY` | Brevo HTTP API key (`api-key` header) for supplier order emails |
-| `FROM_EMAIL` | Verified sender email in Brevo (also used as `replyTo`), e.g. `DukaanMitra <orders@yourdomain.com>` |
+| `GOOGLE_CLIENT_ID` | Google OAuth 2.0 Client ID for Gmail sending |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth 2.0 Client Secret |
+| `GOOGLE_REDIRECT_URI` | OAuth callback URL (e.g. `http://localhost:5001/api/google/callback` or your Render `/api/google/callback`) |
+| `BREVO_API_KEY` | Optional fallback Brevo HTTP API key if Gmail is not connected |
+| `FROM_EMAIL` | Optional fallback sender email for Brevo |
 | `CLIENT_URL` | Allowed CORS origin(s), comma-separated (e.g. `http://localhost:5173,http://localhost:5175` or your Vercel URL) |
 
 ### `client/.env`

@@ -11,6 +11,10 @@ import {
   extractInput,
 } from './extract.js';
 import { resumeAgentRun, startAgentRun } from './agent.js';
+import { buildOrderEmailHtml, sendBrevoEmail } from './services/emailService.js';
+import { sendGmailForUser } from './services/gmailOAuthService.js';
+
+export { sendBrevoEmail };
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -63,105 +67,6 @@ const SupplierSchema = z.object({
   email: z.string().trim().email('Valid email is required').toLowerCase(),
 });
 
-function buildOrderEmailHtml({ shopName, supplierName, items, message }) {
-  const rows = (items || [])
-    .map(
-      (it) =>
-        `<tr><td style="padding:6px 10px;border:1px solid #ddd;">${escapeHtml(it.name)}</td><td style="padding:6px 10px;border:1px solid #ddd;">${escapeHtml(String(it.qty))} ${escapeHtml(it.unit)}</td></tr>`
-    )
-    .join('');
-
-  return `
-    <div style="font-family:sans-serif;max-width:560px;margin:0 auto;color:#1f2937;">
-      <h2 style="color:#15803d;">Stock Order from ${escapeHtml(shopName || 'Kirana Store')}</h2>
-      <p>Namaste ${escapeHtml(supplierName || 'Supplier')},</p>
-      <p>${escapeHtml(message)}</p>
-      <table style="border-collapse:collapse;width:100%;margin:16px 0;">
-        <thead>
-          <tr style="background:#f0fdf4;">
-            <th style="padding:8px 10px;border:1px solid #ddd;text-align:left;">Item</th>
-            <th style="padding:8px 10px;border:1px solid #ddd;text-align:left;">Quantity</th>
-          </tr>
-        </thead>
-        <tbody>${rows}</tbody>
-      </table>
-      <p style="font-size:12px;color:#6b7280;">Sent via DukaanMitra</p>
-    </div>
-  `;
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function parseFromEmail(fromEmail) {
-  const raw = String(fromEmail || '').trim();
-  const match = raw.match(/^(?:"?([^"<]+)"?\s*)?<([^>]+)>$/);
-  if (match) {
-    return { name: (match[1] || 'DukaanMitra').trim(), email: match[2].trim() };
-  }
-  return { name: 'DukaanMitra', email: raw };
-}
-
-export async function sendBrevoEmail({ to, toName, subject, html, text }) {
-  const apiKey = process.env.BREVO_API_KEY;
-  const fromEmail = process.env.FROM_EMAIL;
-  if (!apiKey || !fromEmail) {
-    const err = new Error('BREVO_API_KEY and FROM_EMAIL must be configured on the server.');
-    err.isConfigError = true;
-    throw err;
-  }
-
-  const sender = parseFromEmail(fromEmail);
-
-  // Never auto-retry email sends after timeout.
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
-
-  try {
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'api-key': apiKey,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        sender,
-        to: [{ email: to, ...(toName ? { name: toName } : {}) }],
-        replyTo: { email: sender.email, name: sender.name },
-        subject,
-        htmlContent: html,
-        textContent: text,
-      }),
-      signal: controller.signal,
-    });
-
-    const body = await response.json().catch(() => ({}));
-    console.log('[Brevo] response:', response.status, JSON.stringify(body));
-    if (!response.ok) {
-      const err = new Error(body?.message || body?.code || `Brevo failed with status ${response.status}`);
-      err.isHttpFailure = true;
-      throw err;
-    }
-    return body;
-  } catch (err) {
-    if (err.name === 'AbortError' || err.code === 'ETIMEDOUT' || err.code === 'UND_ERR_CONNECT_TIMEOUT') {
-      const timeoutErr = new Error('Email request timed out. Delivery status is unknown.');
-      timeoutErr.isTimeout = true;
-      throw timeoutErr;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 // Recompute run status once all pending actions on a run have been resolved.
 async function syncRunCompletionAfterAction(supabase, runId, userId) {
   const { data: pending } = await supabase
@@ -185,7 +90,7 @@ export function createApiRouter({
   extractFn = extractInput,
   startRunFn = startAgentRun,
   resumeRunFn = resumeAgentRun,
-  sendEmailFn = sendBrevoEmail,
+  sendEmailFn = null,
 } = {}) {
   const router = express.Router();
 
@@ -429,24 +334,40 @@ export function createApiRouter({
       if (claimed.type === 'supplier_order') {
         const { supplierEmail, supplierName, items, message } = claimed.payload || {};
         try {
-          const emailRes = await sendEmailFn({
-            to: supplierEmail,
-            toName: supplierName,
-            subject: `Stock Order from ${req.user.name || 'DukaanMitra Shop'}`,
-            html: buildOrderEmailHtml({
-              shopName: req.user.name,
-              supplierName,
-              items,
-              message,
-            }),
-            text: `${message}\n\nItems:\n${(items || []).map((i) => `- ${i.name}: ${i.qty} ${i.unit}`).join('\n')}`,
+          const textBody = `${message}\n\nItems:\n${(items || []).map((i) => `- ${i.name}: ${i.qty} ${i.unit}`).join('\n')}`;
+          const htmlBody = buildOrderEmailHtml({
+            shopName: req.user.name,
+            supplierName,
+            items,
+            message,
           });
+          const subject = `Stock Order from ${req.user.name || 'DukaanMitra Shop'}`;
+
+          const emailRes = sendEmailFn
+            ? await sendEmailFn({
+                to: supplierEmail,
+                toName: supplierName,
+                subject,
+                html: htmlBody,
+                text: textBody,
+              })
+            : await sendGmailForUser(userId, {
+                to: supplierEmail,
+                toName: supplierName,
+                subject,
+                body: textBody,
+                html: htmlBody,
+              });
 
           const { data: sentAction } = await supabase
             .from('actions')
             .update({
               status: 'sent',
-              payload: { ...claimed.payload, emailId: emailRes?.messageId || emailRes?.id || null },
+              payload: {
+                ...claimed.payload,
+                from: emailRes?.from || claimed.payload?.from || null,
+                emailId: emailRes?.messageId || emailRes?.id || null,
+              },
               updated_at: new Date().toISOString(),
             })
             .eq('id', actionId)

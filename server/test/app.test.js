@@ -901,4 +901,194 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
       process.env.GEMINI_MODEL = prevModel;
     }
   });
+
+  await t.test('19. Gmail OAuth routes & sendGmailForUser send RFC 2822 raw base64url email', async () => {
+    const {
+      getAuthUrl,
+      handleCallback,
+      sendGmailForUser,
+      setGoogleApisForTesting,
+    } = await import('../services/gmailOAuthService.js');
+
+    const prevId = process.env.GOOGLE_CLIENT_ID;
+    const prevSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const prevUri = process.env.GOOGLE_REDIRECT_URI;
+    const prevClientUrl = process.env.CLIENT_URL;
+    process.env.GOOGLE_CLIENT_ID = 'test-client-id';
+    process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
+    process.env.GOOGLE_REDIRECT_URI = 'http://localhost:5001/api/google/callback';
+    process.env.CLIENT_URL = 'https://dukaanmitra-nu.vercel.app';
+
+    let capturedSend = null;
+    setGoogleApisForTesting({
+      auth: {
+        OAuth2: class FakeOAuth2 {
+          generateAuthUrl(opts) {
+            const params = new URLSearchParams({
+              client_id: 'test-client-id',
+              redirect_uri: 'http://localhost:5001/api/google/callback',
+              access_type: opts.access_type,
+              prompt: opts.prompt,
+              scope: opts.scope.join(' '),
+              state: opts.state,
+            });
+            return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+          }
+          async getToken(code) {
+            assert.equal(code, 'auth-code-123');
+            return { tokens: { access_token: 'acc-1', refresh_token: 'ref-token-1' } };
+          }
+          setCredentials(creds) {
+            this.creds = creds;
+          }
+        },
+      },
+      oauth2() {
+        return {
+          userinfo: {
+            async get() {
+              return { data: { email: 'raju.shop@gmail.com' } };
+            },
+          },
+        };
+      },
+      gmail() {
+        return {
+          users: {
+            messages: {
+              async send(req) {
+                capturedSend = req;
+                return { data: { id: 'gmail-msg-99' } };
+              },
+            },
+          },
+        };
+      },
+    });
+
+    try {
+      // 1) GET /api/google/connect returns auth URL with state JWT
+      const connRes = await fetch(`${srv.baseUrl}/api/google/connect`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(connRes.status, 200);
+      const { url } = await connRes.json();
+      assert.ok(url.includes('accounts.google.com'));
+      const stateParam = new URL(url).searchParams.get('state');
+      assert.ok(stateParam);
+
+      // 2) Status before callback is disconnected
+      const statusBefore = await (await fetch(`${srv.baseUrl}/api/google/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })).json();
+      assert.equal(statusBefore.connected, false);
+
+      // 3) Callback exchanges code, stores google_email + google_refresh_token, redirects
+      const cbRes = await fetch(
+        `${srv.baseUrl}/api/google/callback?code=auth-code-123&state=${encodeURIComponent(stateParam)}`,
+        { redirect: 'manual' }
+      );
+      assert.equal(cbRes.status, 302);
+      assert.equal(
+        cbRes.headers.get('location'),
+        'https://dukaanmitra-nu.vercel.app/suppliers?gmail=connected'
+      );
+
+      const statusAfter = await (await fetch(`${srv.baseUrl}/api/google/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })).json();
+      assert.equal(statusAfter.connected, true);
+      assert.equal(statusAfter.googleEmail, 'raju.shop@gmail.com');
+
+      // 4) sendGmailForUser builds RFC 2822 raw base64url email
+      const sent = await sendGmailForUser(userId, {
+        to: 'balaji@example.com',
+        subject: 'Order 2 kg Rice',
+        body: 'Please send 2 kg Rice.',
+      });
+      assert.equal(sent.provider, 'gmail');
+      assert.equal(sent.from, 'raju.shop@gmail.com');
+      assert.equal(sent.messageId, 'gmail-msg-99');
+      const decodedRaw = Buffer.from(capturedSend.requestBody.raw, 'base64url').toString('utf8');
+      assert.match(decodedRaw, /^From: raju\.shop@gmail\.com\r\nTo: balaji@example\.com\r\nSubject: Order 2 kg Rice/);
+      assert.match(decodedRaw, /Please send 2 kg Rice\./);
+
+      // 5) Disconnect clears tokens
+      const discRes = await fetch(`${srv.baseUrl}/api/google/disconnect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(discRes.status, 200);
+      const statusCleared = await (await fetch(`${srv.baseUrl}/api/google/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })).json();
+      assert.equal(statusCleared.connected, false);
+      assert.equal(statusCleared.googleEmail, null);
+
+      // Ensure getAuthUrl/handleCallback remain directly callable too
+      assert.ok(getAuthUrl(userId).includes('state='));
+      const cbDirect = await handleCallback('auth-code-123', stateParam);
+      assert.equal(cbDirect.googleEmail, 'raju.shop@gmail.com');
+    } finally {
+      setGoogleApisForTesting(null);
+      process.env.GOOGLE_CLIENT_ID = prevId;
+      process.env.GOOGLE_CLIENT_SECRET = prevSecret;
+      process.env.GOOGLE_REDIRECT_URI = prevUri;
+      process.env.CLIENT_URL = prevClientUrl;
+    }
+  });
+
+  await t.test('20. propose_supplier_order matches supplier by name/default, sends via Gmail, and handles missing supplier', async () => {
+    const { setToolsSendEmailForTesting } = await import('../tools.js');
+    const runId = 'run-sup-gmail';
+    fakeDb.tables.runs.push({ id: runId, user_id: userId, input_type: 'text', extracted: {}, status: 'running' });
+
+    const sentPayloads = [];
+    setToolsSendEmailForTesting(async (_uid, mail) => {
+      sentPayloads.push(mail);
+      return { provider: 'gmail', from: 'raju.shop@gmail.com', messageId: 'gmail-order-1' };
+    });
+
+    try {
+      const state = { planSaved: false, toolCalls: 0, pausedForUser: false };
+      const tools = createRunTools({ userId, runId, state });
+      const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+      await byName.save_plan.runAsync({ args: { steps: ['Lookup supplier', 'Send reorder email'] } });
+
+      // 1) Partial name match ("Balaji") -> sends email and returns SENT observation
+      const resNamed = await byName.propose_supplier_order.runAsync({
+        args: {
+          supplierName: 'Balaji',
+          items: [{ name: 'Rice', qty: 2, unit: 'kg' }],
+        },
+      });
+      assert.equal(resNamed.status, 'SENT');
+      assert.equal(resNamed.supplierName, 'Balaji Grains & Oils');
+      assert.equal(resNamed.supplierEmail, 'balaji@example.com');
+      assert.equal(resNamed.from, 'raju.shop@gmail.com');
+      assert.equal(resNamed.messageId, 'gmail-order-1');
+      assert.match(sentPayloads[0].body, /2 kg Rice/);
+
+      // 2) No supplier name spoken -> falls back to default supplier
+      const resDefault = await byName.propose_supplier_order.runAsync({
+        args: {
+          items: [{ name: 'Toor Dal', qty: 5, unit: 'kg' }],
+        },
+      });
+      assert.equal(resDefault.status, 'SENT');
+      assert.equal(resDefault.supplierEmail, 'balaji@example.com');
+
+      // 3) Unknown supplier name -> clear SUPPLIER_NOT_FOUND prompt
+      const resMissing = await byName.propose_supplier_order.runAsync({
+        args: {
+          supplierName: 'Nonexistent Wholesaler',
+          items: [{ name: 'Rice', qty: 2, unit: 'kg' }],
+        },
+      });
+      assert.equal(resMissing.status, 'SUPPLIER_NOT_FOUND');
+      assert.match(resMissing.message, /Suppliers page/i);
+    } finally {
+      setToolsSendEmailForTesting(null);
+    }
+  });
 });

@@ -1,6 +1,12 @@
 import { FunctionTool } from '@google/adk';
 import { z } from 'zod';
 import { getSupabase } from './db.js';
+import { sendGmailForUser } from './services/gmailOAuthService.js';
+
+let sendGmailOverride = null;
+export function setToolsSendEmailForTesting(fn) {
+  sendGmailOverride = fn;
+}
 
 const MAX_TOOL_CALLS = 12;
 
@@ -350,9 +356,11 @@ export function createRunTools({ userId, runId, state }) {
 
   const proposeSupplierOrderTool = new FunctionTool({
     name: 'propose_supplier_order',
-    description: 'Creates a PENDING supplier email order approval card for the shop owner. Does NOT send email directly.',
+    description:
+      'Looks up the shopkeeper supplier in Supabase (by name, item-linked supplier, or default supplier) and sends the purchase order email from the shopkeeper connected Gmail account.',
     parameters: z.object({
-      supplierId: z.string().min(1).describe('UUID of the supplier from find_supplier.'),
+      supplierId: z.string().nullable().optional().describe('Supplier UUID if already known from find_supplier.'),
+      supplierName: z.string().nullable().optional().describe('Supplier name spoken or typed by the shopkeeper, if any.'),
       items: z.array(
         z.object({
           name: z.string().min(1),
@@ -361,29 +369,99 @@ export function createRunTools({ userId, runId, state }) {
           unit: z.string().min(1),
         })
       ).min(1),
-      message: z.string().min(1).describe('Clear, polite order message for the supplier.'),
+      message: z.string().nullable().optional().describe('Optional order note for the supplier.'),
     }),
-    execute: async ({ supplierId, items, message }) =>
-      executeWithTrace('propose_supplier_order', { supplierId, items, message }, async () => {
+    execute: async ({ supplierId, supplierName, items, message }) =>
+      executeWithTrace('propose_supplier_order', { supplierId, supplierName, items, message }, async () => {
         for (const item of items) {
           if (!(item.qty > 0)) {
             throw new Error(`Invalid quantity for "${item.name}": must be > 0`);
           }
         }
+
         const supabase = getSupabase();
-        const { data: supplier, error: supErr } = await supabase
+        const { data: suppliers, error: supErr } = await supabase
           .from('suppliers')
-          .select('id, name, email')
-          .eq('id', supplierId)
+          .select('id, name, email, created_at')
           .eq('user_id', userId)
-          .maybeSingle();
+          .order('created_at', { ascending: true });
 
         if (supErr) throw supErr;
-        if (!supplier) {
-          throw new Error(`Supplier ${supplierId} not found for your shop.`);
+        if (!suppliers || suppliers.length === 0) {
+          return {
+            status: 'SUPPLIER_MISSING',
+            message: 'No suppliers found. Please add the supplier name and email on the Suppliers page first.',
+          };
         }
 
-        const { data: action, error } = await supabase
+        let supplier = null;
+        if (supplierId?.trim()) {
+          supplier = suppliers.find((s) => s.id === supplierId.trim()) || null;
+        } else if (supplierName?.trim()) {
+          const match = matchByTokens(supplierName, suppliers);
+          supplier = match.exactMatch || match.candidates[0] || null;
+          if (!supplier) {
+            return {
+              status: 'SUPPLIER_NOT_FOUND',
+              message: `No supplier matching "${supplierName}" was found. Please add the supplier's name and email on the Suppliers page first.`,
+            };
+          }
+        } else {
+          // Fall back to item-linked supplier_id in inventory, or the shopkeeper's default supplier.
+          const { data: invItems } = await supabase
+            .from('inventory')
+            .select('name, supplier_id')
+            .eq('user_id', userId);
+          for (const reqItem of items) {
+            const matchInv = matchByTokens(reqItem.name, invItems || []);
+            const invHit = matchInv.exactMatch || matchInv.candidates[0];
+            if (invHit?.supplier_id) {
+              supplier = suppliers.find((s) => s.id === invHit.supplier_id) || null;
+              if (supplier) break;
+            }
+          }
+          if (!supplier) {
+            supplier = suppliers[0];
+          }
+        }
+
+        if (!supplier || !supplier.email?.trim()) {
+          return {
+            status: 'SUPPLIER_MISSING',
+            message: 'Supplier email is missing. Please add the supplier name and email on the Suppliers page first.',
+          };
+        }
+
+        const { data: owner } = await supabase
+          .from('users')
+          .select('name')
+          .eq('id', userId)
+          .maybeSingle();
+        const shopName = owner?.name || 'DukaanMitra Shop';
+
+        const itemLines = items.map((i) => `- ${i.qty} ${i.unit} ${i.name}`).join('\n');
+        const summaryItems = items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(', ');
+        const subject = `Purchase Order from ${shopName}: ${summaryItems}`.slice(0, 140);
+        const body = [
+          `Namaste ${supplier.name},`,
+          '',
+          `Please supply the following items for ${shopName}:`,
+          itemLines,
+          ...(message?.trim() ? ['', `Note: ${message.trim()}`] : []),
+          '',
+          'Thank you!',
+          shopName,
+        ].join('\n');
+
+        const sendFn = sendGmailOverride || sendGmailForUser;
+        const sent = await sendFn(userId, {
+          to: supplier.email,
+          toName: supplier.name,
+          subject,
+          body,
+        });
+
+        await supabase
           .from('actions')
           .insert({
             run_id: runId,
@@ -393,23 +471,20 @@ export function createRunTools({ userId, runId, state }) {
               supplierId: supplier.id,
               supplierName: supplier.name,
               supplierEmail: supplier.email,
+              from: sent.from || null,
+              emailId: sent.messageId || null,
               items,
-              message,
+              message: body,
             },
-            status: 'pending',
-          })
-          .select('id, type, status')
-          .single();
+            status: 'sent',
+          });
 
-        if (error) throw error;
-        state.pendingActionCreated = true;
         return {
-          actionId: action.id,
-          type: action.type,
-          status: action.status,
+          status: 'SENT',
           supplierName: supplier.name,
           supplierEmail: supplier.email,
-          note: 'Pending supplier order created. Email will only be sent after the shop owner clicks Approve.',
+          from: sent.from || null,
+          messageId: sent.messageId || null,
         };
       }),
   });
