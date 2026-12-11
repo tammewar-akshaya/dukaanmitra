@@ -9,15 +9,10 @@ import { createGoogleAuthRouter } from './routes/googleAuth.js';
 // Load server/.env reliably whether started from repo root or from server/.
 dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
 
-export function createApp(routeDeps) {
-  const app = express();
-
-  // Trust Render / reverse proxy headers so express-rate-limit uses client IP cleanly.
-  app.set('trust proxy', 1);
-
-  const allowedOrigins = (
-    process.env.CLIENT_URL || 'http://localhost:*'
-  )
+// Validate an origin against CLIENT_URL (supports comma-separated values and localhost:* in dev).
+export function isOriginAllowed(origin) {
+  if (!origin) return true;
+  const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:*')
     .split(',')
     .map((o) => o.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''))
     .filter(Boolean);
@@ -26,20 +21,27 @@ export function createApp(routeDeps) {
     process.env.NODE_ENV !== 'production' ||
     allowedOrigins.includes('http://localhost:*');
 
-  function isOriginAllowed(origin) {
-    if (!origin) return true;
-    const normalized = origin.trim().replace(/\/+$/, '');
-    if (allowedOrigins.includes('*') || allowedOrigins.includes(normalized)) return true;
-    if (allowAnyLocalhost && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
-      return true;
-    }
-    console.warn(`CORS blocked origin: "${normalized}" | allowed: ${JSON.stringify(allowedOrigins)}`);
-    return false;
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (allowedOrigins.includes('*') || allowedOrigins.includes(normalized)) return true;
+  if (allowAnyLocalhost && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
+    return true;
   }
+  return false;
+}
+
+export function createApp(routeDeps) {
+  const app = express();
+
+  // Trust Render / reverse proxy headers so express-rate-limit uses client IP cleanly.
+  app.set('trust proxy', 1);
 
   const corsOptions = {
     origin(origin, callback) {
-      return callback(null, isOriginAllowed(origin));
+      const ok = isOriginAllowed(origin);
+      if (!ok && origin) {
+        console.warn(`CORS blocked origin: "${origin}"`);
+      }
+      return callback(null, ok);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],

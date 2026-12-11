@@ -35,6 +35,28 @@ export function getPrimaryClientUrl() {
   return concrete || 'http://localhost:5173';
 }
 
+// Keep callback redirects strictly on an allowed frontend origin (never an open redirect).
+function resolveAllowedClientUrl(candidate) {
+  if (!candidate) return getPrimaryClientUrl();
+  const normalized = String(candidate).trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+$/.test(normalized)) return getPrimaryClientUrl();
+
+  const entries = (process.env.CLIENT_URL || 'http://localhost:*')
+    .split(',')
+    .map((o) => o.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const allowAnyLocalhost =
+    process.env.NODE_ENV !== 'production' ||
+    entries.includes('http://localhost:*');
+
+  if (entries.includes(normalized)) return normalized;
+  if (allowAnyLocalhost && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
+    return normalized;
+  }
+  return getPrimaryClientUrl();
+}
+
 function createOAuthClient() {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
@@ -45,23 +67,27 @@ function createOAuthClient() {
       'GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI must be configured on the server.'
     );
   }
+  if (process.env.NODE_ENV === 'production' && /localhost|127\.0\.0\.1/i.test(redirectUri)) {
+    console.warn(`[Gmail OAuth] WARNING: GOOGLE_REDIRECT_URI points to localhost in production: ${redirectUri}`);
+  }
 
   const g = getGoogle();
   return new g.auth.OAuth2(clientId, clientSecret, redirectUri);
 }
 
-// Generate Google OAuth consent URL with a short-lived signed state JWT carrying userId.
-export function getAuthUrl(userId) {
+// Generate Google OAuth consent URL with account chooser enabled and signed state JWT.
+export function getAuthUrl(userId, clientOrigin = null) {
   const oauth2Client = createOAuthClient();
+  const clientUrl = resolveAllowedClientUrl(clientOrigin);
   const state = jwt.sign(
-    { sub: userId, purpose: 'gmail_oauth' },
+    { sub: userId, purpose: 'gmail_oauth', clientUrl },
     getJwtSecret(),
     { expiresIn: '15m' }
   );
 
   return oauth2Client.generateAuthUrl({
     access_type: 'offline',
-    prompt: 'consent',
+    prompt: 'select_account consent',
     scope: GMAIL_SCOPES,
     state,
   });
@@ -133,10 +159,12 @@ export async function handleCallback(code, state) {
 
   if (updateErr) throw updateErr;
 
+  const targetClientUrl = resolveAllowedClientUrl(payload.clientUrl);
+
   return {
     userId,
     googleEmail,
-    redirectUrl: `${getPrimaryClientUrl()}/suppliers?gmail=connected`,
+    redirectUrl: `${targetClientUrl}/suppliers?gmail=connected`,
   };
 }
 

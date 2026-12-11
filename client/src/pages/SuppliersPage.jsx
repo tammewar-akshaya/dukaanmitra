@@ -53,7 +53,9 @@ export default function SuppliersPage() {
     setGmailBusy(true);
     setError('');
     try {
-      const { data } = await api.get('/google/connect');
+      const { data } = await api.get('/google/connect', {
+        params: { clientUrl: window.location.origin },
+      });
       if (!data?.url) throw new Error('Did not receive Google OAuth URL');
       window.location.href = data.url;
     } catch (err) {

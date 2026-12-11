@@ -967,14 +967,17 @@ test('DukaanMitra end-to-end scenarios', async (t) => {
     });
 
     try {
-      // 1) GET /api/google/connect returns auth URL with state JWT
-      const connRes = await fetch(`${srv.baseUrl}/api/google/connect`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      // 1) GET /api/google/connect returns auth URL with account chooser + clientUrl in state JWT
+      const connRes = await fetch(
+        `${srv.baseUrl}/api/google/connect?clientUrl=${encodeURIComponent('https://dukaanmitra-nu.vercel.app')}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
       assert.equal(connRes.status, 200);
       const { url } = await connRes.json();
       assert.ok(url.includes('accounts.google.com'));
-      const stateParam = new URL(url).searchParams.get('state');
+      const parsedUrl = new URL(url);
+      assert.equal(parsedUrl.searchParams.get('prompt'), 'select_account consent');
+      const stateParam = parsedUrl.searchParams.get('state');
       assert.ok(stateParam);
 
       // 2) Status before callback is disconnected

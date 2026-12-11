@@ -16,7 +16,8 @@ export function createGoogleAuthRouter({
   // Returns Google OAuth consent URL for the logged-in shopkeeper.
   router.get('/connect', requireAuth, (req, res, next) => {
     try {
-      const url = getAuthUrlFn(req.user.id);
+      const clientOrigin = req.query?.clientUrl || req.headers.origin || null;
+      const url = getAuthUrlFn(req.user.id, clientOrigin);
       res.json({ url });
     } catch (err) {
       next(err);
