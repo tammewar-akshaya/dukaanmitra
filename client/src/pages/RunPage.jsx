@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
+import { setCached } from '../cache.js';
 import ApprovalCard from '../components/ApprovalCard.jsx';
 
 const RUN_STATUS_STYLE = {
@@ -30,30 +31,50 @@ export default function RunPage() {
   const [answering, setAnswering] = useState(false);
   const [actionError, setActionError] = useState('');
 
-  const fetchRun = useCallback(async () => {
+  const fetchRun = useCallback(async (signal) => {
     try {
-      const res = await api.get(`/runs/${id}`);
+      const res = await api.get(`/runs/${id}`, { signal });
       setData(res.data);
       setError('');
+      return res.data;
     } catch (err) {
+      if (err?.code === 'ERR_CANCELED') return null;
       setError(getErrorMessage(err, 'Failed to load run details'));
+      return null;
     } finally {
       setLoading(false);
     }
   }, [id]);
 
+  // Initial fetch on mount / id change.
   useEffect(() => {
-    fetchRun();
+    const controller = new AbortController();
+    fetchRun(controller.signal);
+    return () => controller.abort();
   }, [fetchRun]);
 
+  // Sequential polling while queued or running; restarts automatically after ask_user answers.
+  const runStatus = data?.run?.status;
   useEffect(() => {
-    const status = data?.run?.status;
-    if (status === 'queued' || status === 'running') {
-      const timer = setInterval(fetchRun, 1500);
-      return () => clearInterval(timer);
+    if (runStatus !== 'queued' && runStatus !== 'running') return undefined;
+    let cancelled = false;
+    let timerId = null;
+    const controller = new AbortController();
+
+    async function tick() {
+      await fetchRun(controller.signal);
+      if (!cancelled) {
+        timerId = setTimeout(tick, 1500);
+      }
     }
-    return undefined;
-  }, [data?.run?.status, fetchRun]);
+
+    timerId = setTimeout(tick, 1500);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (timerId) clearTimeout(timerId);
+    };
+  }, [runStatus, fetchRun]);
 
   async function handleAnswerSubmit(e) {
     e.preventDefault();
@@ -75,6 +96,7 @@ export default function RunPage() {
     setActionError('');
     try {
       await api.post(`/actions/${actionId}/approve`);
+      setCached('inventory', null);
       await fetchRun();
     } catch (err) {
       setActionError(getErrorMessage(err, 'Approval failed'));

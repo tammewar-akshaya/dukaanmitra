@@ -1,11 +1,16 @@
 import axios from 'axios';
 
-const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:5001').replace(/\/+$/, '');
+export const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:5001').replace(/\/+$/, '');
 
 export const api = axios.create({
   baseURL: `${API_BASE}/api`,
-  timeout: 60000,
+  timeout: 15000,
 });
+
+// Fire-and-forget backend wake-up ping so Render cold starts begin immediately on app load.
+export function warmupServer() {
+  fetch(`${API_BASE}/health`, { method: 'GET', cache: 'no-store' }).catch(() => {});
+}
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('dm_token');

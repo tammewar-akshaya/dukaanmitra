@@ -2,24 +2,33 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
+import { getCached, setCached } from '../cache.js';
 
 export default function HistoryPage() {
-  const [runs, setRuns] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cachedRuns = getCached('runs');
+  const [runs, setRuns] = useState(cachedRuns || []);
+  const [loading, setLoading] = useState(!cachedRuns);
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     async function load() {
       try {
         const { data } = await api.get('/runs');
-        setRuns(data.runs || []);
+        if (cancelled) return;
+        const next = data.runs || [];
+        setCached('runs', next);
+        setRuns(next);
       } catch (err) {
-        setError(getErrorMessage(err, 'Failed to load run history'));
+        if (!cancelled) setError(getErrorMessage(err, 'Failed to load run history'));
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     load();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (

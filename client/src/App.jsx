@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { warmupServer } from './api.js';
+import { clearCache } from './cache.js';
 import Layout from './components/Layout.jsx';
 import AuthPage from './pages/AuthPage.jsx';
 import HistoryPage from './pages/HistoryPage.jsx';
@@ -22,13 +24,19 @@ function loadInitialUser() {
 export default function App() {
   const [user, setUser] = useState(loadInitialUser);
 
+  useEffect(() => {
+    warmupServer();
+  }, []);
+
   function handleAuthSuccess(userObj, token) {
+    clearCache();
     localStorage.setItem('dm_token', token);
     localStorage.setItem('dm_user', JSON.stringify(userObj));
     setUser(userObj);
   }
 
   function handleLogout() {
+    clearCache();
     localStorage.removeItem('dm_token');
     localStorage.removeItem('dm_user');
     setUser(null);

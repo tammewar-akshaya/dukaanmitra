@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Loader2, Square } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
+import { getCached, setCached } from '../cache.js';
 import ConfirmExtracted from '../components/ConfirmExtracted.jsx';
 import {
   BillCameraSticker,
@@ -33,7 +34,12 @@ export default function HomePage() {
   const [error, setError] = useState('');
   const [extraction, setExtraction] = useState(location.state?.preExtracted || null);
   const [startingRun, setStartingRun] = useState(false);
-  const [lowStockCount, setLowStockCount] = useState(null);
+  const [lowStockCount, setLowStockCount] = useState(() => {
+    const cached = getCached('inventory');
+    return cached
+      ? cached.filter((it) => Number(it.qty) <= Number(it.reorder_level)).length
+      : null;
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -41,7 +47,9 @@ export default function HomePage() {
       .get('/inventory')
       .then(({ data }) => {
         if (cancelled) return;
-        const low = (data.items || []).filter(
+        const items = data.items || [];
+        setCached('inventory', items);
+        const low = items.filter(
           (it) => Number(it.qty) <= Number(it.reorder_level)
         ).length;
         setLowStockCount(low);
@@ -68,6 +76,7 @@ export default function HomePage() {
 
       const { data } = await api.post('/extract', form, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 60000,
       });
       setExtraction(data);
     } catch (err) {

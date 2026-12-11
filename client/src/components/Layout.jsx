@@ -1,6 +1,5 @@
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LogOut } from 'lucide-react';
-import { api } from '../api.js';
 import { ShopAwning } from './Stickers.jsx';
 
 const NAV_ITEMS = [
@@ -14,19 +13,15 @@ export default function Layout({ user, onLogout, children }) {
   const location = useLocation();
   const navigate = useNavigate();
 
-  async function handleLogout() {
-    try {
-      await api.post('/auth/logout');
-    } catch {
-      // Stateless JWT logout
-    }
+  function handleLogout() {
+    // JWT auth is stateless: clear session immediately so logout never blocks on network/cold start.
     onLogout();
     navigate('/login');
   }
 
   return (
     <div className="min-h-screen flex flex-col bg-neutral-100 text-neutral-950">
-      <header className="sticky top-0 z-20 bg-neutral-100/95 backdrop-blur-xs">
+      <header className="sticky top-0 z-20 bg-neutral-100 border-b border-neutral-200/70">
         <ShopAwning />
         <div className="max-w-md sm:max-w-2xl mx-auto px-4 pt-3 pb-2 flex items-center justify-between gap-3">
           <Link to="/" className="text-2xl font-extrabold tracking-tight text-black">

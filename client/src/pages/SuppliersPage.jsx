@@ -2,31 +2,38 @@ import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Edit3, Loader2, Mail, Plus } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
+import { getCached, setCached } from '../cache.js';
 
 export default function SuppliersPage() {
+  const cachedSuppliers = getCached('suppliers');
+  const cachedGmail = getCached('gmailStatus');
   const [searchParams, setSearchParams] = useSearchParams();
-  const [suppliers, setSuppliers] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [suppliers, setSuppliers] = useState(cachedSuppliers || []);
+  const [loading, setLoading] = useState(!cachedSuppliers);
   const [error, setError] = useState('');
   const [form, setForm] = useState({ name: '', email: '' });
   const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  const [gmailStatus, setGmailStatus] = useState({ connected: false, googleEmail: null });
-  const [gmailLoading, setGmailLoading] = useState(true);
+  const [gmailStatus, setGmailStatus] = useState(cachedGmail || { connected: false, googleEmail: null });
+  const [gmailLoading, setGmailLoading] = useState(!cachedGmail);
   const [gmailBusy, setGmailBusy] = useState(false);
   const [gmailNotice, setGmailNotice] = useState('');
 
   async function loadPageData() {
-    setLoading(true);
-    setGmailLoading(true);
+    if (!getCached('suppliers')) setLoading(true);
+    if (!getCached('gmailStatus')) setGmailLoading(true);
     try {
       const [supRes, gmailRes] = await Promise.all([
         api.get('/suppliers'),
         api.get('/google/status').catch(() => ({ data: { connected: false, googleEmail: null } })),
       ]);
-      setSuppliers(supRes.data.suppliers || []);
-      setGmailStatus(gmailRes.data || { connected: false, googleEmail: null });
+      const nextSups = supRes.data.suppliers || [];
+      const nextGmail = gmailRes.data || { connected: false, googleEmail: null };
+      setCached('suppliers', nextSups);
+      setCached('gmailStatus', nextGmail);
+      setSuppliers(nextSups);
+      setGmailStatus(nextGmail);
       setError('');
     } catch (err) {
       setError(getErrorMessage(err, 'Failed to load suppliers'));
@@ -70,7 +77,9 @@ export default function SuppliersPage() {
     setGmailNotice('');
     try {
       await api.post('/google/disconnect');
-      setGmailStatus({ connected: false, googleEmail: null });
+      const cleared = { connected: false, googleEmail: null };
+      setCached('gmailStatus', cleared);
+      setGmailStatus(cleared);
     } catch (err) {
       setError(getErrorMessage(err, 'Could not disconnect Gmail'));
     } finally {

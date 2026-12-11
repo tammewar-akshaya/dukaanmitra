@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Edit3, Loader2, Plus } from 'lucide-react';
 import { api, getErrorMessage } from '../api.js';
+import { getCached, setCached } from '../cache.js';
 
 export default function InventoryPage() {
-  const [items, setItems] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cachedItems = getCached('inventory');
+  const [items, setItems] = useState(cachedItems || []);
+  const [loading, setLoading] = useState(!cachedItems);
   const [error, setError] = useState('');
   const [form, setForm] = useState({ name: '', qty: '', unit: 'kg', reorder_level: '5' });
   const [editingId, setEditingId] = useState(null);
@@ -15,10 +17,12 @@ export default function InventoryPage() {
   const navigate = useNavigate();
 
   async function loadItems() {
-    setLoading(true);
+    if (!getCached('inventory')) setLoading(true);
     try {
       const { data } = await api.get('/inventory');
-      setItems(data.items || []);
+      const next = data.items || [];
+      setCached('inventory', next);
+      setItems(next);
       setError('');
     } catch (err) {
       setError(getErrorMessage(err, 'Failed to load inventory'));
